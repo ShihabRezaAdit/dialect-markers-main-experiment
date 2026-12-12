@@ -86,6 +86,14 @@
 #   --- AAE speaker annotation (exploratory; workbooks and key never go to GitHub) ---
 #   annot-build [--instructions-writing F] [--instructions-checking F]   AAE_writing.xlsx, AAE_checking.xlsx and the secret key (runs/ANNOT/)
 #   annot-import <writing|checking> <returned .xlsx>   import with checks (stops on any unknown, missing or altered value)
+#   --- round 3 (decisions log, 12 December 2026) ---
+#   heldout-rates <jobs|compress|prepare|gen|analyze>   held-out test at keep rates 0.75 and 0.33 (confirmatory;
+#                    prereg/prereg_heldout_rates.md must be committed first); compress, gen: GPU
+#   heldout-rates <seventy-prepare|seventy-gen|seventy-analyze>   70B on the held-out passages at 0.5 (exploratory)
+#   sc-mech <cpu|neutral-check|neutral-compress|neutral-prepare|gen|neutral-analyze>   SC mechanism (exploratory;
+#                    neutral-*: oracle with a dialect-neutral score); neutral-check, neutral-compress, gen: GPU
+#   x1-ans <items|render|render-collect|prepare|gen|analyze>   Indian English answers (exploratory; no human audit):
+#                    render the questions (CPU array), then answers at 0.5 (gen: GPU)
 #   status           which outputs exist
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -424,5 +432,44 @@ case "$step" in
                 echo "when all finish: ./run_main.sh heldout analyze" ;;
               *) echo "unknown step heldout $sub"; exit 1 ;;
             esac ;;
-  *) sed -n '2,89p' "$0"; exit 1 ;;
+  heldout-rates) sub="${ARGS[0]:?step, e.g. jobs}"; S=scripts/heldout_rates.py
+            stats() { ( act stats; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 10 python $S "$@" ); }
+            case "$sub" in
+              jobs|prepare|analyze|seventy-prepare|seventy-analyze) stats "$sub" ;;
+              compress) for r in 0.75 0.33; do echo "submitted held-out SC at $r: job $(script_gpu_array "ix_HRATES_SC_$r" 0 sc $S compress $r)"; done
+                echo "when both finish: ./run_main.sh heldout-rates prepare" ;;
+              gen) [ -f runs/HELDOUT_RATES/prompts_all.jsonl ] || { echo "run ./run_main.sh heldout-rates prepare first"; exit 1; }
+                models="${ARGS[*]:1}"; [ -n "$models" ] || models="M1 M2 M3 M4"
+                for m in $models; do echo "submitted held-out rates $m: job $(script_gpu_array "ix_HRATES_$m" 0 gen $S generate "$m" 1)"; done
+                echo "when all finish: ./run_main.sh heldout-rates analyze" ;;
+              seventy-gen) [ -f runs/HELDOUT_RATES/prompts_seventy.jsonl ] || { echo "run ./run_main.sh heldout-rates seventy-prepare first"; exit 1; }
+                n=16; echo "submitted 70B held-out answers: array $(script_gpu_array ix_HRATES_M5F "0-$((n - 1))" gen $S seventy-generate $n) ($n shards)"
+                echo "when all finish: ./run_main.sh heldout-rates seventy-analyze" ;;
+              *) echo "unknown step heldout-rates $sub"; exit 1 ;;
+            esac ;;
+  sc-mech)  sub="${ARGS[0]:?step, e.g. cpu}"; S=scripts/exploratory/sc_mechanism.py
+            case "$sub" in
+              cpu|neutral-prepare|neutral-analyze) ( act stats; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 10 python $S "$sub" ) ;;
+              neutral-check|neutral-compress) echo "submitted SC mechanism $sub: job $(script_gpu_array "ix_SCMECH_$sub" 0 sc $S "$sub")" ;;
+              gen) [ -f runs/SC_MECH/prompts_neutral.jsonl ] || { echo "run ./run_main.sh sc-mech neutral-prepare first"; exit 1; }
+                models="${ARGS[*]:1}"; [ -n "$models" ] || models="M1 M2 M3 M4"
+                for m in $models; do echo "submitted SC mechanism answers $m: job $(script_gpu_array "ix_SCMECH_$m" 0 gen $S generate "$m" 1)"; done
+                echo "when all finish: ./run_main.sh sc-mech neutral-analyze" ;;
+              *) echo "unknown step sc-mech $sub"; exit 1 ;;
+            esac ;;
+  x1-ans)   sub="${ARGS[0]:?step, e.g. items}"; S=scripts/exploratory/x1_answers.py; N=32
+            case "$sub" in
+              items|render-collect|prepare|analyze) ( act stats; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 10 python $S "$sub" ) ;;
+              render) [ -f runs/X1_ANS/render/jobs.jsonl ] || { echo "run ./run_main.sh x1-ans items first"; exit 1; }
+                [ -n "${CPU_PARTITION:-}" ] || { echo "cluster.env: CPU_PARTITION is required"; exit 1; }
+                j=$(sbatch --parsable --job-name ix_X1ANS_render --partition "$CPU_PARTITION" --array "0-$((N - 1))" --cpus-per-task 1 --mem "$RENDER_MEM" \
+                      --time "$TIME_RENDER" $(qos) --output "logs/%x_%A_%a.out" slurm/script_render_array.sbatch $S "$N")
+                echo "submitted Indian English question rendering: array $j ($N tasks); when done: ./run_main.sh x1-ans render-collect" ;;
+              gen) [ -f runs/X1_ANS/prompts_all.jsonl ] || { echo "run ./run_main.sh x1-ans prepare first"; exit 1; }
+                models="${ARGS[*]:1}"; [ -n "$models" ] || models="M1 M2 M3 M4"
+                for m in $models; do echo "submitted Indian English answers $m: job $(script_gpu_array "ix_X1ANS_$m" 0 gen $S generate "$m" 1)"; done
+                echo "when all finish: ./run_main.sh x1-ans analyze" ;;
+              *) echo "unknown step x1-ans $sub"; exit 1 ;;
+            esac ;;
+  *) sed -n '2,97p' "$0"; exit 1 ;;
 esac
