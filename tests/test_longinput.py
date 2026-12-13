@@ -114,3 +114,14 @@ def test_survival_split_by_gold_paragraph():
     out = LI.survival_split(sae, aave, LI.context(sae), LI.context(aave), {0})
     assert out["distractor"] is None or out["distractor"] == 0.0
     assert out["gold"] == out["all"]
+
+
+def test_chat_tokens_counts_tokens_not_keys():
+    class Tok:   # returns a dict from tokenize=True, as some transformers versions do
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            text = "<user> " + msgs[0]["content"] + " <assistant>"
+            return {"input_ids": [1] * 9, "attention_mask": [1] * 9} if tokenize else text
+
+        def __call__(self, s, add_special_tokens=False):
+            return {"input_ids": s.split()}
+    assert LI.chat_tokens(Tok(), "one two three four five six seven eight") == 10
