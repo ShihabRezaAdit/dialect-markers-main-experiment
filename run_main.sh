@@ -94,7 +94,7 @@
 #                    neutral-*: oracle with a dialect-neutral score); neutral-check, neutral-compress, gen: GPU
 #   x1-ans <items|render|render-collect|prepare|gen|analyze>   Indian English answers (exploratory; no human audit):
 #                    render the questions (CPU array), then answers at 0.5 (gen: GPU)
-#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; every job 1 GPU, 4 CPUs; rendering 8 CPUs, no GPU) ---
+#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; every job 1 GPU, 4 CPUs; rendering 4 CPUs (8 threads, 8 processes), no GPU) ---
 #   longinput-download   the pinned HotpotQA file (login node, internet)
 #   longinput-measure    read-only lengths and limits (login node)
 #   longinput-smoke      the first 20 drawn questions end to end with M1 (runs/LONGINPUT_SMOKE/); also the quota check
@@ -498,7 +498,7 @@ case "$step" in
               longinput-smoke)
                 export LONGINPUT_SMOKE=1
                 [ -f runs/LONGINPUT_SMOKE/items.json ] || login gen prepare
-                r=$(li smoke_render render 8 01:00:00 - - 8)
+                r=$(li smoke_render render 4 01:00:00 - - 8)
                 c=$(li smoke_collect gen 4 00:30:00 - "$r" 1 render-collect)
                 s=$(li smoke_SC sc 4 00:30:00 - "$c" 1 compress SC@0.5)
                 p=$(li smoke_prompts stats 4 00:20:00 - "$s" 1 prompts s1)
@@ -508,7 +508,7 @@ case "$step" in
                 echo "check with: squeue -u \$USER -o '%.10i %.22j %.3t %.10M %.5C %R'" ;;
               longinput-stage1)
                 [ -f runs/LONGINPUT/items.json ] || { echo "run ./run_main.sh longinput-prepare first"; exit 1; }
-                r=$(li render render 8 "$TIME_RENDER" - - 8)
+                r=$(li render render 4 "$TIME_RENDER" - - 8)
                 c=$(li collect gen 4 01:00:00 - "$r" 1 render-collect)
                 s=$(li SC05 sc 4 "$TIME_GPU" 0-7 "$c" 1 compress SC@0.5 8)
                 echo "stage 1: render $r -> collect $c -> SC at 0.50 array $s"

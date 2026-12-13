@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One long-input job (scripts/longinput.py): the CPUs run_main.sh asks for (4, with one GPU; rendering 8, no GPU), cached models only.
+# One long-input job (scripts/longinput.py): the CPUs run_main.sh asks for (4, with one GPU; rendering 4 CPUs, which the nodes allocate as 8 threads, with 8 processes and no GPU), cached models only.
 # Usage (via run_main.sh): sbatch ... slurm/longinput_job.sbatch <env short name> <P> <longinput.py args...>
 #   P = 1: run the step once (inside an array, SLURM_ARRAY_TASK_ID is the shard index).
 #   P > 1: rendering only; runs P render tasks at the same time on this job's CPUs ("render P t" for t = 0..P-1).
