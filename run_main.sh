@@ -94,7 +94,7 @@
 #                    neutral-*: oracle with a dialect-neutral score); neutral-check, neutral-compress, gen: GPU
 #   x1-ans <items|render|render-collect|prepare|gen|analyze>   Indian English answers (exploratory; no human audit):
 #                    render the questions (CPU array), then answers at 0.5 (gen: GPU)
-#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; every job 1 GPU, 4 CPUs, rendering 8) ---
+#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; every job 1 GPU, 4 CPUs; rendering 8 CPUs, no GPU) ---
 #   longinput-download   the pinned HotpotQA file (login node, internet)
 #   longinput-measure    read-only lengths and limits (login node)
 #   longinput-smoke      the first 20 drawn questions end to end with M1 (runs/LONGINPUT_SMOKE/); also the quota check
@@ -481,7 +481,8 @@ case "$step" in
             li() {  # li <name> <env> <cpus> <time> <array spec or -> <dependency or -> <P> <longinput.py args...>: prints the job id
               local name="$1" env="$2" cpus="$3" t="$4" arr="$5" dep="$6" P="$7"; shift 7
               local extra=(); [ "$arr" = - ] || extra+=(--array "$arr"); [ "$dep" = - ] || extra+=(--dependency "afterok:$dep")
-              sbatch --parsable --job-name "ix_LI_$name" --partition "$PARTITION" --gres "$GPU_GRES" --cpus-per-task "$cpus" --mem 64G --time "$t" $(qos) \
+              [ "$P" -gt 1 ] || extra+=(--gres "$GPU_GRES")   # rendering (P > 1) uses CPUs only and asks for no GPU (decisions log, 12 December 2026)
+              sbatch --parsable --job-name "ix_LI_$name" --partition "$PARTITION" --cpus-per-task "$cpus" --mem 64G --time "$t" $(qos) \
                 "${extra[@]}" --export "ALL,LONGINPUT_SMOKE=${LONGINPUT_SMOKE:-0}" --output "logs/%x_%A_%a.out" slurm/longinput_job.sbatch "$env" "$P" "$@"
             }
             login() { ( act "$1"; shift; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 10 python $LI "$@" ); }
