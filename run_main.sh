@@ -94,11 +94,14 @@
 #                    neutral-*: oracle with a dialect-neutral score); neutral-check, neutral-compress, gen: GPU
 #   x1-ans <items|render|render-collect|prepare|gen|analyze>   Indian English answers (exploratory; no human audit):
 #                    render the questions (CPU array), then answers at 0.5 (gen: GPU)
-#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; every GPU job 1 GPU and 4 CPUs; rendering CPU-only on CPU_PARTITION, LI_RENDER_CPUS processes, default 32) ---
+#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; GPU jobs 1 GPU and 4 CPUs; rendering, collect, prompts
+#       and analyze CPU-only on CPU_PARTITION; Selective Context packed, 8 processes on 1 GPU per keep rate) ---
 #   longinput-download   the pinned HotpotQA file (login node, internet)
 #   longinput-measure    read-only lengths and limits (login node)
-#   longinput-smoke      the first 20 drawn questions end to end with M1 (runs/LONGINPUT_SMOKE/); also the quota check
-#   longinput-prepare    the draw (login node, once); then longinput-stage1, -stage2, -stage3, longinput-analyze
+#   longinput-prepare    the draw (login node, once)
+#   longinput-smoke [resume]  the first 20 drawn questions end to end with M1 (runs/LONGINPUT_SMOKE/), plus the packed-vs-array check
+#   longinput-queue <render job | done>  every full-set job with dependencies; GPU jobs wait for the smoke analyze and pack check
+#   longinput-runtimes   longest runtime per job name and x 1.5;  longinput-analyze  the analysis on the login node (fallback)
 #   status           which outputs exist
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -478,11 +481,20 @@ case "$step" in
             esac ;;
   longinput-*)
             LI=scripts/longinput.py
-            li() {  # li <name> <env> <cpus> <time> <array spec or -> <dependency or -> <P> <longinput.py args...>: prints the job id
+            KD=(--kill-on-invalid-dep=no)   # a job whose dependency failed stays pending (DependencyNeverSatisfied) and never runs
+            deps() { [ "$1" = - ] && return; echo "--dependency afterok:$1"; }
+            li() {  # li <name> <env> <cpus> <time> <array spec or -> <dependencies a:b:... or -> <P> <longinput.py args...>: GPU job, prints the job id
               local name="$1" env="$2" cpus="$3" t="$4" arr="$5" dep="$6" P="$7"; shift 7
-              local extra=(); [ "$arr" = - ] || extra+=(--array "$arr"); [ "$dep" = - ] || extra+=(--dependency "afterok:$dep")
+              local extra=(); [ "$arr" = - ] || extra+=(--array "$arr")
               sbatch --parsable --job-name "ix_LI_$name" --partition "$PARTITION" --gres "$GPU_GRES" --cpus-per-task "$cpus" --mem 64G --time "$t" $(qos) \
-                "${extra[@]}" --export "ALL,LONGINPUT_SMOKE=${LONGINPUT_SMOKE:-0}" --output "logs/%x_%A_%a.out" slurm/longinput_job.sbatch "$env" "$P" "$@"
+                ${extra[@]+"${extra[@]}"} $(deps "$dep") "${KD[@]}" --export "ALL,LONGINPUT_SMOKE=${LONGINPUT_SMOKE:-0}" --output "logs/%x_%A_%a.out" \
+                slurm/longinput_job.sbatch "$env" "$P" "$@"
+            }
+            lc() {  # lc <name> <env> <time> <dependencies or -> <longinput.py args...>: CPU-only job on the CPU partition (4 CPUs, no GPU), prints the job id
+              local name="$1" env="$2" t="$3" dep="$4"; shift 4
+              [ -n "${CPU_PARTITION:-}" ] || { echo "cluster.env: CPU_PARTITION is required"; exit 1; }
+              sbatch --parsable --job-name "ix_LI_$name" --partition "$CPU_PARTITION" --cpus-per-task 4 --mem 64G --time "$t" $(qos) \
+                $(deps "$dep") "${KD[@]}" --export "ALL,LONGINPUT_SMOKE=${LONGINPUT_SMOKE:-0}" --output "logs/%x_%A_%a.out" slurm/longinput_job.sbatch "$env" 1 "$@"
             }
             lir() {  # lir <name> <time>: CPU-only rendering on the CPU partition, no GPU; P processes on P CPUs (decisions log, 13 December 2026)
               local name="$1" t="$2" P="${LI_RENDER_CPUS:-32}"
@@ -491,51 +503,60 @@ case "$step" in
                 --export "ALL,LONGINPUT_SMOKE=${LONGINPUT_SMOKE:-0}" --output "logs/%x_%A_%a.out" slurm/longinput_job.sbatch render "$P"
             }
             login() { ( act "$1"; shift; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 10 python $LI "$@" ); }
-            gens() {  # gens <set> <dependency or -> <models...>
-              local set="$1" dep="$2"; shift 2
+            GEN=()
+            gens() {  # gens <set> <dependencies> <models...>: one answer array per model; ids collected in GEN
+              local set="$1" dep="$2" j; shift 2
               for m in "$@"; do n=1; [ "$set" = s3 ] && n=2
-                echo "  answers $set $m: $(li "gen_${set}_$m" gen 4 "$TIME_GPU" "0-$((n - 1))" "$dep" 1 generate "$set" "$m" "$n")"; done
+                j=$(li "gen_${set}_$m" gen 4 "$TIME_GPU" "0-$((n - 1))" "$dep" 1 generate "$set" "$m" "$n"); GEN+=("$j")
+                echo "  answers $set $m: $j"; done
             }
+            GATE=logs/longinput_smoke_gate.txt   # "<smoke analyze job> <packcheck job>", written by longinput-smoke
             case "$step" in
               longinput-download) ( export HF_HUB_OFFLINE=0; login gen download ) ;;
               longinput-measure)  login gen measure ;;
               longinput-prepare)  login gen prepare ;;
-              longinput-smoke)
+              longinput-smoke)    # longinput-smoke [resume]: resume keeps a finished smoke rendering and starts at collect
                 export LONGINPUT_SMOKE=1
                 [ -f runs/LONGINPUT_SMOKE/items.json ] || login gen prepare
-                r=$(lir smoke_render 01:00:00)
-                c=$(li smoke_collect gen 4 00:30:00 - "$r" 1 render-collect)
-                s=$(li smoke_SC sc 4 00:30:00 - "$c" 1 compress SC@0.5)
-                p=$(li smoke_prompts stats 4 00:20:00 - "$s" 1 prompts s1)
+                if [ "${ARGS[0]:-}" = resume ]; then r=-; else r=$(lir smoke_render 01:00:00); fi
+                c=$(lc smoke_collect gen 00:30:00 "$r" render-collect)
+                k=$(li smoke_packcheck sc 4 01:00:00 - "$c" 8 packcheck SC@0.5)
+                s=$(li smoke_SC sc 4 00:30:00 - "$c" 8 compress SC@0.5 8)
+                p=$(lc smoke_prompts stats 00:20:00 "$s" prompts s1)
                 g=$(li smoke_gen gen 4 00:30:00 - "$p" 1 generate s1 M1)
-                a=$(li smoke_analyze stats 4 00:20:00 - "$g" 1 analyze)
-                echo "submitted the smoke chain: render $r -> collect $c -> SC $s -> prompts $p -> M1 $g -> analyze $a"
-                echo "check with: squeue -u \$USER -o '%.10i %.22j %.3t %.10M %.5C %R'" ;;
-              longinput-stage1)
+                a=$(lc smoke_analyze stats 00:20:00 "$g" analyze)
+                echo "$a $k" > "$GATE"
+                echo "submitted the smoke chain: render ${r/-/kept} -> collect $c (CPU) -> packed SC $s (GPU) and pack check $k (GPU)"
+                echo "  -> prompts $p (CPU) -> M1 $g (GPU) -> analyze $a (CPU); full-set GPU jobs will wait for $a and $k ($GATE)" ;;
+              longinput-queue)    # longinput-queue <render job id | done>: every full-set job, chained by dependencies
                 [ -f runs/LONGINPUT/items.json ] || { echo "run ./run_main.sh longinput-prepare first"; exit 1; }
-                r=$(lir render "${LI_RENDER_TIME:-$TIME_RENDER}")
-                c=$(li collect gen 4 01:00:00 - "$r" 1 render-collect)
-                s=$(li SC05 sc 4 "$TIME_GPU" 0-7 "$c" 1 compress SC@0.5 8)
-                echo "stage 1: render $r -> collect $c -> SC at 0.50 array $s"
-                echo "when the SC array has finished: ./run_main.sh longinput-stage1-answers" ;;
-              longinput-stage1-answers)
-                login stats prompts s1; gens s1 - M1 M2 ;;
-              longinput-stage2)
-                gens s1 - M3 M4
-                for r in 0.75 0.33; do echo "  SC at $r: $(li "SC$r" sc 4 "$TIME_GPU" 0-7 - 1 compress "SC@$r" 8)"; done
-                echo "when both SC arrays have finished: ./run_main.sh longinput-stage2-answers" ;;
-              longinput-stage2-answers)
-                login stats prompts s2; gens s2 - M1 M2 M3 M4 ;;
-              longinput-stage3)
-                echo "  L1: $(li L1 compress 4 "$TIME_GPU" 0-23 - 1 compress L1 24)"
-                echo "  L2: $(li L2 compress 4 "$TIME_GPU" 0-9 - 1 compress L2 10)"
-                echo "  LL: $(li LL compress 4 "$TIME_GPU" 0-7 - 1 compress LL 8)"
-                echo "  RECOMP scores: $(li RE compress 4 "$TIME_GPU" - - 1 compress RE)"
-                echo "when all four have finished: ./run_main.sh longinput-stage3-answers" ;;
-              longinput-stage3-answers)
-                login stats prompts s3; gens s3 - M1 M2 M3 M4 ;;
+                R="${ARGS[0]:?give the running render job id, or done}"; [ "$R" = done ] && R=-
+                [ -s "$GATE" ] || { echo "$GATE missing: submit ./run_main.sh longinput-smoke first"; exit 1; }
+                read -r GA GK _ < "$GATE"; [ -n "${GA:-}" ] && [ -n "${GK:-}" ] || { echo "$GATE is malformed"; exit 1; }
+                G="$GA:$GK"
+                c=$(lc collect gen 01:00:00 "$R" render-collect)
+                echo "collect $c (CPU, after render ${R/-/done}); every GPU job below also waits for smoke analyze $GA and pack check $GK"
+                s05=$(li SC0.5 sc 4 "$TIME_GPU" - "$c:$G" 8 compress SC@0.5 8)
+                s075=$(li SC0.75 sc 4 "$TIME_GPU" - "$c:$G" 8 compress SC@0.75 8)
+                s033=$(li SC0.33 sc 4 "$TIME_GPU" - "$c:$G" 8 compress SC@0.33 8)
+                l1=$(li L1 compress 4 "$TIME_GPU" 0-23 "$c:$G" 1 compress L1 24)
+                l2=$(li L2 compress 4 "$TIME_GPU" 0-9 "$c:$G" 1 compress L2 10)
+                ll=$(li LL compress 4 "$TIME_GPU" 0-7 "$c:$G" 1 compress LL 8)
+                re=$(li RE compress 4 "$TIME_GPU" - "$c:$G" 1 compress RE)
+                echo "  SC packed (8 processes, 1 GPU each): 0.50 $s05, 0.75 $s075, 0.33 $s033; L1 $l1 (24), L2 $l2 (10), LL $ll (8), RECOMP scores $re"
+                p1=$(lc prompts_s1 stats 02:00:00 "$s05" prompts s1)
+                p2=$(lc prompts_s2 stats 02:00:00 "$s075:$s033" prompts s2)
+                p3=$(lc prompts_s3 stats 02:00:00 "$l1:$l2:$ll:$re" prompts s3)
+                echo "  prompts (CPU): s1 $p1, s2 $p2, s3 $p3"
+                gens s1 "$p1:$G" M1 M2 M3 M4; gens s2 "$p2:$G" M1 M2 M3 M4; gens s3 "$p3:$G" M1 M2 M3 M4
+                a=$(lc analyze stats 12:00:00 "$(IFS=:; echo "${GEN[*]}")" analyze)
+                echo "  analyze $a (CPU, after all answers)" ;;
+              longinput-runtimes) # the longest runtime per job name so far, and that runtime x 1.5 (for tightening time limits)
+                grep -H "^runtime_seconds=" logs/ix_LI_*.out 2>/dev/null | sed -E 's#^logs/(ix_LI_.*)_[0-9]+_[0-9]+\.out:runtime_seconds=#\1 #' | sort | \
+                  awk '{ if ($2 > mx[$1]) mx[$1] = $2; n[$1]++ } END { for (k in mx) { m = int((mx[k] * 3 + 1) / 2);
+                    printf "%-26s jobs %3d  longest %6d s  x1.5 = %02d:%02d:%02d\n", k, n[k], mx[k], m / 3600, (m % 3600) / 60, m % 60 } }' | sort ;;
               longinput-analyze) login stats analyze ;;
               *) echo "unknown step $step"; exit 1 ;;
             esac ;;
-  *) sed -n '2,103p' "$0"; exit 1 ;;
+  *) sed -n '2,105p' "$0"; exit 1 ;;
 esac
