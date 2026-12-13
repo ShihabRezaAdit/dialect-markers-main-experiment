@@ -94,6 +94,11 @@
 #                    neutral-*: oracle with a dialect-neutral score); neutral-check, neutral-compress, gen: GPU
 #   x1-ans <items|render|render-collect|prepare|gen|analyze>   Indian English answers (exploratory; no human audit):
 #                    render the questions (CPU array), then answers at 0.5 (gen: GPU)
+#   --- long inputs, HotpotQA (prereg/prereg_longinput.md must be committed first; every job 1 GPU, 4 CPUs, rendering 8) ---
+#   longinput-download   the pinned HotpotQA file (login node, internet)
+#   longinput-measure    read-only lengths and limits (login node)
+#   longinput-smoke      the first 20 drawn questions end to end with M1 (runs/LONGINPUT_SMOKE/); also the quota check
+#   longinput-prepare    the draw (login node, once); then longinput-stage1, -stage2, -stage3, longinput-analyze
 #   status           which outputs exist
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -471,5 +476,60 @@ case "$step" in
                 echo "when all finish: ./run_main.sh x1-ans analyze" ;;
               *) echo "unknown step x1-ans $sub"; exit 1 ;;
             esac ;;
-  *) sed -n '2,97p' "$0"; exit 1 ;;
+  longinput-*)
+            LI=scripts/longinput.py
+            li() {  # li <name> <env> <cpus> <time> <array spec or -> <dependency or -> <P> <longinput.py args...>: prints the job id
+              local name="$1" env="$2" cpus="$3" t="$4" arr="$5" dep="$6" P="$7"; shift 7
+              local extra=(); [ "$arr" = - ] || extra+=(--array "$arr"); [ "$dep" = - ] || extra+=(--dependency "afterok:$dep")
+              sbatch --parsable --job-name "ix_LI_$name" --partition "$PARTITION" --gres "$GPU_GRES" --cpus-per-task "$cpus" --mem 64G --time "$t" $(qos) \
+                "${extra[@]}" --export "ALL,LONGINPUT_SMOKE=${LONGINPUT_SMOKE:-0}" --output "logs/%x_%A_%a.out" slurm/longinput_job.sbatch "$env" "$P" "$@"
+            }
+            login() { ( act "$1"; shift; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; nice -n 10 python $LI "$@" ); }
+            gens() {  # gens <set> <dependency or -> <models...>
+              local set="$1" dep="$2"; shift 2
+              for m in "$@"; do n=1; [ "$set" = s3 ] && n=2
+                echo "  answers $set $m: $(li "gen_${set}_$m" gen 4 "$TIME_GPU" "0-$((n - 1))" "$dep" 1 generate "$set" "$m" "$n")"; done
+            }
+            case "$step" in
+              longinput-download) ( export HF_HUB_OFFLINE=0; login gen download ) ;;
+              longinput-measure)  login gen measure ;;
+              longinput-prepare)  login gen prepare ;;
+              longinput-smoke)
+                export LONGINPUT_SMOKE=1
+                [ -f runs/LONGINPUT_SMOKE/items.json ] || login gen prepare
+                r=$(li smoke_render render 8 01:00:00 - - 8)
+                c=$(li smoke_collect gen 4 00:30:00 - "$r" 1 render-collect)
+                s=$(li smoke_SC sc 4 00:30:00 - "$c" 1 compress SC@0.5)
+                p=$(li smoke_prompts stats 4 00:20:00 - "$s" 1 prompts s1)
+                g=$(li smoke_gen gen 4 00:30:00 - "$p" 1 generate s1 M1)
+                a=$(li smoke_analyze stats 4 00:20:00 - "$g" 1 analyze)
+                echo "submitted the smoke chain: render $r -> collect $c -> SC $s -> prompts $p -> M1 $g -> analyze $a"
+                echo "check with: squeue -u \$USER -o '%.10i %.22j %.3t %.10M %.5C %R'" ;;
+              longinput-stage1)
+                [ -f runs/LONGINPUT/items.json ] || { echo "run ./run_main.sh longinput-prepare first"; exit 1; }
+                r=$(li render render 8 "$TIME_RENDER" - - 8)
+                c=$(li collect gen 4 01:00:00 - "$r" 1 render-collect)
+                s=$(li SC05 sc 4 "$TIME_GPU" 0-7 "$c" 1 compress SC@0.5 8)
+                echo "stage 1: render $r -> collect $c -> SC at 0.50 array $s"
+                echo "when the SC array has finished: ./run_main.sh longinput-stage1-answers" ;;
+              longinput-stage1-answers)
+                login stats prompts s1; gens s1 - M1 M2 ;;
+              longinput-stage2)
+                gens s1 - M3 M4
+                for r in 0.75 0.33; do echo "  SC at $r: $(li "SC$r" sc 4 "$TIME_GPU" 0-7 - 1 compress "SC@$r" 8)"; done
+                echo "when both SC arrays have finished: ./run_main.sh longinput-stage2-answers" ;;
+              longinput-stage2-answers)
+                login stats prompts s2; gens s2 - M1 M2 M3 M4 ;;
+              longinput-stage3)
+                echo "  L1: $(li L1 compress 4 "$TIME_GPU" 0-23 - 1 compress L1 24)"
+                echo "  L2: $(li L2 compress 4 "$TIME_GPU" 0-9 - 1 compress L2 10)"
+                echo "  LL: $(li LL compress 4 "$TIME_GPU" 0-7 - 1 compress LL 8)"
+                echo "  RECOMP scores: $(li RE compress 4 "$TIME_GPU" - - 1 compress RE)"
+                echo "when all four have finished: ./run_main.sh longinput-stage3-answers" ;;
+              longinput-stage3-answers)
+                login stats prompts s3; gens s3 - M1 M2 M3 M4 ;;
+              longinput-analyze) login stats analyze ;;
+              *) echo "unknown step $step"; exit 1 ;;
+            esac ;;
+  *) sed -n '2,103p' "$0"; exit 1 ;;
 esac
