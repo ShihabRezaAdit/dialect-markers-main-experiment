@@ -4,6 +4,10 @@
 # Usage (via run_main.sh): sbatch ... slurm/longinput_job.sbatch <env short name> <P> <longinput.py args...>
 #   P = 1: run the step once (inside an array, SLURM_ARRAY_TASK_ID is the shard index).
 #   P > 1, "render": P render tasks at the same time on this job's CPUs ("render P t" for t = 0..P-1).
+#   "render <n> <t,t,...>": the listed shards of the n-shard split ("render n t" for each listed t; the list has P entries), so
+#          several jobs can share one split without changing it (decisions log, 13 December 2026, memory and time).
+#   Before every render process, scripts/longinput_renderguard.py trim removes a half-written last line of its shard file (a process
+#   killed while writing can leave one); before render-collect, longinput_renderguard.py check requires every text exactly once.
 #   P > 1, "compress <which> P": P compress processes at the same time on this job's one GPU; process t runs exactly what array task t
 #          runs ("compress <which> P" with SLURM_ARRAY_TASK_ID=t), so the per-text call, seeds and output files are the same.
 #   P > 1, "packcheck SC@<rate>" (smoke items only): the array way (tasks one after another) and the packed way, each in its own copy
@@ -22,6 +26,7 @@ MV="MODULES_${SHORT}"; MODS="${!MV:-${MODULES:-}}"
 source "$ENV_ROOT/env-$SHORT/bin/activate"
 nvidia-smi --query-gpu=name,memory.total --format=csv 2>/dev/null || echo "no GPU in this job"
 LOGDIR="$PWD/logs"; ID="${SLURM_JOB_ID:-local}"
+if [ "${LONGINPUT_SMOKE:-0}" = 1 ]; then RDIR=runs/LONGINPUT_SMOKE/render; else RDIR=runs/LONGINPUT/render; fi
 start=$(date +%s)
 
 packed_compress() {  # packed_compress <code dir> <P> <which> <log tag>: P processes of "compress <which> P", process t as array task t
@@ -65,10 +70,22 @@ if [ "${1:-}" = packcheck ]; then
   [ "$P" -gt 1 ] || { echo "packcheck needs P > 1"; exit 1; }
   packcheck "$P" "${2:?SC@rate}"
 elif [ "$P" -eq 1 ]; then
+  if [ "${1:-}" = render-collect ]; then
+    python scripts/longinput_renderguard.py check "$RDIR" "${LI_RENDER_SHARDS:-32}" || exit 1
+  fi
   python scripts/longinput.py "$@"
 elif [ "${1:-}" = render ]; then
-  for t in $(seq 0 $((P - 1))); do
-    python scripts/longinput.py render "$P" "$t" > "logs/longinput_render_${ID}_$t.out" 2>&1 &
+  if [ $# -eq 3 ]; then N="$2"; IFS=, read -r -a TS <<< "$3"; else N="$P"; TS=($(seq 0 $((P - 1)))); fi
+  [ "${#TS[@]}" -eq "$P" ] || { echo "render: ${#TS[@]} shards listed for $P CPUs"; exit 1; }
+  for t in "${TS[@]}"; do
+    [[ "$t" =~ ^[0-9]+$ ]] && [ "$t" -lt "$N" ] || { echo "render: shard '$t' is not in 0..$((N - 1))"; exit 1; }
+  done
+  echo "render: shards ${TS[*]} of the $N-shard split"
+  for t in "${TS[@]}"; do
+    python scripts/longinput_renderguard.py trim "$RDIR/shards/shard_$(printf %03d "$t").jsonl" || exit 1
+  done
+  for t in "${TS[@]}"; do
+    python scripts/longinput.py render "$N" "$t" > "logs/longinput_render_${ID}_$t.out" 2>&1 &
   done
   fail=0
   for j in $(jobs -p); do wait "$j" || fail=1; done
