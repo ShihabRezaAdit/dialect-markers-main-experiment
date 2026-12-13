@@ -54,6 +54,10 @@ Every result is reported in the paper whatever its direction.
 - Compressing each paragraph separately makes Selective Context keep about the same share of every paragraph; it cannot move words between paragraphs.
 - Questions over a length limit are excluded before the draw, so the sample is shorter than the full validation set.
 
+## Correction before the draw (12 December 2026)
+
+The read-only length measurement counted the two keys of the dict that `apply_chat_template(tokenize=True)` returns in the installed transformers, so every prompt length was 2 and the prompt-length exclusion could never apply. The count now renders the chat template as text and tokenizes it, and stops on an implausibly small count. Nothing had been drawn, rendered, compressed or answered. The rule, data, tests and stages are unchanged; only the script and its hash below change (decisions log, 12 December 2026).
+
 ## Fixed code and settings
 
 Every step that makes data or results stops unless these SHA-256 values match (line endings normalised; `configs/main.yaml` sections hashed as in `prereg.py`).
@@ -103,7 +107,7 @@ Every step that makes data or results stops unless these SHA-256 values match (l
   "scripts/exploratory/robustness_c.py": "43871ddfcb22ff15cc771584bceb21ab67dce1633262c1d46d68793c4a8d687c",
   "scripts/exploratory/robustness_c789.py": "fd36a8c8db69f263287f8e913a165dd197d65d383196227995c822b79efacf76",
   "scripts/heldout.py": "68df070abdc64ebf1b4927f131fc89509f099c283e071739a5e5e13e2ac37fa2",
-  "scripts/longinput.py": "8115539f9c9ae3514d9aa68c3077a1190b35330c79f226b6e64a9dafa033ea42"
+  "scripts/longinput.py": "e29c692d6763ee2a10a66573f5f38e8b63cd93e6b1a003ba3b24a0f1575780a2"
  }
 }
 ```

@@ -152,6 +152,17 @@ def draw(eligible: list[dict], n: int) -> list[dict]:
     return [eligible[i] for i in idx]
 
 
+def chat_tokens(tok, text: str) -> int:
+    """Tokens of the chat prompt the model receives (one user message, generation prompt added). The template is rendered as
+    text and then tokenized, because apply_chat_template(tokenize=True) returns a dict of two lists in some transformers versions
+    (correction, 12 December 2026: counting its keys gave 2 for every prompt)."""
+    s = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True)
+    n = len(tok(s, add_special_tokens=False)["input_ids"])
+    if n < len(text.split()) // 4:
+        raise SystemExit(f"chat prompt of {len(text.split())} words counted as {n} tokens; check the tokenizer")
+    return n
+
+
 class Limits:
     """Token counts against every limit of the plan: each model's chat prompt + 64 output tokens <= max_model_len, each paragraph
     <= GPT-2's window (+1 as sc_compress counts), the context (and, for LongLLMLingua, the question) <= Llama-2's window."""
@@ -167,8 +178,7 @@ class Limits:
 
     def measure(self, units: list[str], question: str) -> dict:
         p = prompt(units, question)
-        out = {f"prompt_{m}": len(t.apply_chat_template([{"role": "user", "content": p}], tokenize=True, add_generation_prompt=True))
-               for m, t in self.models.items()}
+        out = {f"prompt_{m}": chat_tokens(t, p) for m, t in self.models.items()}
         out["paragraph_gpt2_max"] = max(len(self.gpt2(u, add_special_tokens=False)["input_ids"]) + 1 for u in units)
         out["context_llama2"] = len(self.llama2(context(units) + "\n\n" + question, add_special_tokens=False)["input_ids"])
         return out
